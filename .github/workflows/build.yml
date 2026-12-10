@@ -1,0 +1,42 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the project
+        run: unzip -q spendsense-android.zip -d android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build
+        working-directory: android
+        env:
+          APP_VERSION_CODE: ${{ github.run_number }}
+          APP_VERSION_NAME: 1.${{ github.run_number }}
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk SpendSense.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest SpendSense.apk --title "SpendSense (build ${{ github.run_number }})" --notes "Latest build. Download SpendSense.apk on your phone and open it."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpendSense-apk
+          path: SpendSense.apk
