@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -15,6 +16,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unpack the project
         run: unzip -q spendsense-android.zip -d android
+      - name: Apply patches
+        run: |
+          for p in patches/*.patch; do
+            [ -e "$p" ] || continue
+            echo "Applying $p"
+            patch -p1 --forward -d android < "$p"
+          done
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -31,11 +39,13 @@ jobs:
           APP_VERSION_CODE: ${{ github.run_number }}
           APP_VERSION_NAME: 1.${{ github.run_number }}
         run: gradle --no-daemon :app:assembleRelease
+      - name: Copy the APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk SpendSense.apk
       - name: Publish
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk SpendSense.apk
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest SpendSense.apk --title "SpendSense (build ${{ github.run_number }})" --notes "Latest build. Download SpendSense.apk on your phone and open it."
       - uses: actions/upload-artifact@v4
