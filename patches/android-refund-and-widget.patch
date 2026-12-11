@@ -66,7 +66,7 @@ index 2eafd57..276228e 100644
          @JavascriptInterface
          fun openAppSettings() {
 diff --git a/app/src/main/java/app/spendsense/SmsFilter.kt b/app/src/main/java/app/spendsense/SmsFilter.kt
-index 4622b14..e8fa56c 100644
+index 4622b14..d84424e 100644
 --- a/app/src/main/java/app/spendsense/SmsFilter.kt
 +++ b/app/src/main/java/app/spendsense/SmsFilter.kt
 @@ -1,9 +1,10 @@
@@ -83,7 +83,20 @@ index 4622b14..e8fa56c 100644
   */
  object SmsFilter {
      private val IGNORE = listOf(
-@@ -34,4 +35,22 @@ object SmsFilter {
+@@ -25,7 +26,11 @@ object SmsFilter {
+     )
+     private val CREDIT_ONLY = Regex("\\b(credited|received|deposited)\\b", RegexOption.IGNORE_CASE)
+     private val REAL_DEBIT = Regex("debited|spent|sent|paid|withdrawn|deducted|charged", RegexOption.IGNORE_CASE)
+-    private val AMOUNT = Regex("(?:rs\\.?|inr|₹)\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?", RegexOption.IGNORE_CASE)
++    // "Rs.250", "Rs:85.00", "INR 1,250", "₹99", and SBI's "debited by 75.0" with no currency.
++    private val AMOUNT = Regex(
++        "(?:rs|inr|₹)\\s*[.:]?\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?|\\b(?:debited|credited)\\s+(?:by|with|for)\\s+[0-9][0-9,]*(?:\\.\\d{1,2})?\\b(?!\\s*[/:-]\\d)",
++        RegexOption.IGNORE_CASE,
++    )
+ 
+     fun isSpend(text: String): Boolean {
+         if (text.length < 10 || text.length > 1500) return false
+@@ -34,4 +39,22 @@ object SmsFilter {
          if (CREDIT_ONLY.containsMatchIn(text) && !REAL_DEBIT.containsMatchIn(text)) return false
          return AMOUNT.containsMatchIn(text)
      }
