@@ -1,0 +1,511 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 911d4e4..bf53e51 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -44,5 +44,18 @@
+                 <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+             </intent-filter>
+         </receiver>
++
++        <!-- Home-screen widget: today's spend and what's left this month. Only the launcher can deliver updates. -->
++        <receiver
++            android:name=".SpendWidget"
++            android:exported="false"
++            android:label="SpendSense">
++            <intent-filter>
++                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
++            </intent-filter>
++            <meta-data
++                android:name="android.appwidget.provider"
++                android:resource="@xml/spend_widget_info" />
++        </receiver>
+     </application>
+ </manifest>
+diff --git a/app/src/main/java/app/spendsense/MainActivity.kt b/app/src/main/java/app/spendsense/MainActivity.kt
+index 2eafd57..276228e 100644
+--- a/app/src/main/java/app/spendsense/MainActivity.kt
++++ b/app/src/main/java/app/spendsense/MainActivity.kt
+@@ -137,6 +137,8 @@ class MainActivity : AppCompatActivity() {
+     override fun onPause() {
+         web.onPause()
+         CookieManager.getInstance().flush()
++        // Spends added just now show on the home-screen widget without waiting for its next refresh.
++        if (SpendWidget.hasWidgets(this)) WidgetWorker.refreshNow(this)
+         super.onPause()
+     }
+ 
+@@ -196,6 +198,30 @@ class MainActivity : AppCompatActivity() {
+             Store.clear(this@MainActivity)
+         }
+ 
++        /** Whether the home-screen widget is turned on, and whether one is on the home screen. */
++        @JavascriptInterface
++        fun widgetStatus(): String = JSONObject()
++            .put("enabled", Store.widgetToken(this@MainActivity) != null)
++            .put("placed", SpendWidget.hasWidgets(this@MainActivity))
++            .toString()
++
++        /** Saves the read-only widget token (it can only read today's spend and what's left) and refreshes the widget. */
++        @JavascriptInterface
++        fun setWidgetToken(token: String): Boolean {
++            if (!Store.setWidgetToken(this@MainActivity, token)) return false
++            WidgetWorker.schedule(this@MainActivity)
++            WidgetWorker.refreshNow(this@MainActivity)
++            SpendWidget.renderAll(this@MainActivity)
++            return true
++        }
++
++        @JavascriptInterface
++        fun clearWidget() {
++            Store.clearWidget(this@MainActivity)
++            WidgetWorker.cancel(this@MainActivity)
++            SpendWidget.renderAll(this@MainActivity)
++        }
++
+         /** For the "Allow restricted settings" step on phones that block SMS for sideloaded apps. */
+         @JavascriptInterface
+         fun openAppSettings() {
+diff --git a/app/src/main/java/app/spendsense/SmsFilter.kt b/app/src/main/java/app/spendsense/SmsFilter.kt
+index 4622b14..d84424e 100644
+--- a/app/src/main/java/app/spendsense/SmsFilter.kt
++++ b/app/src/main/java/app/spendsense/SmsFilter.kt
+@@ -1,9 +1,10 @@
+ package app.spendsense
+ 
+ /**
+- * Decides, on the phone, whether an SMS looks like money leaving the account.
+- * Anything that doesn't (OTPs, credits, reminders, offers, personal chats) is dropped here
+- * and never sent anywhere. This mirrors the server's rules in shared/sms.ts.
++ * Decides, on the phone, whether an SMS looks like money leaving the account, or a refund
++ * that has been credited back. Anything else (OTPs, other credits, reminders, offers,
++ * personal chats) is dropped here and never sent anywhere. This mirrors the server's rules
++ * in shared/sms.ts (parseSms and parseRefund).
+  */
+ object SmsFilter {
+     private val IGNORE = listOf(
+@@ -25,7 +26,11 @@ object SmsFilter {
+     )
+     private val CREDIT_ONLY = Regex("\\b(credited|received|deposited)\\b", RegexOption.IGNORE_CASE)
+     private val REAL_DEBIT = Regex("debited|spent|sent|paid|withdrawn|deducted|charged", RegexOption.IGNORE_CASE)
+-    private val AMOUNT = Regex("(?:rs\\.?|inr|₹)\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?", RegexOption.IGNORE_CASE)
++    // "Rs.250", "Rs:85.00", "INR 1,250", "₹99", and SBI's "debited by 75.0" with no currency.
++    private val AMOUNT = Regex(
++        "(?:rs|inr|₹)\\s*[.:]?\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?|\\b(?:debited|credited)\\s+(?:by|with|for)\\s+[0-9][0-9,]*(?:\\.\\d{1,2})?\\b(?!\\s*[/:-]\\d)",
++        RegexOption.IGNORE_CASE,
++    )
+ 
+     fun isSpend(text: String): Boolean {
+         if (text.length < 10 || text.length > 1500) return false
+@@ -34,4 +39,22 @@ object SmsFilter {
+         if (CREDIT_ONLY.containsMatchIn(text) && !REAL_DEBIT.containsMatchIn(text)) return false
+         return AMOUNT.containsMatchIn(text)
+     }
++
++    // A refund only counts once the money is back: "credited", not "initiated" or "will be credited".
++    private val REFUND = Regex("\\b(refund(ed)?|reversal|reversed)\\b", RegexOption.IGNORE_CASE)
++    private val CREDITED = Regex("\\b(credited|received|deposited|added to)\\b", RegexOption.IGNORE_CASE)
++    private val NOT_YET = Regex("\\b(will be|initiated|in process|processing|shortly|within \\d)\\b", RegexOption.IGNORE_CASE)
++    private val REFUND_SKIP = listOf("\\botp\\b", "one[- ]time password", "verification code", "\\bcashback\\b")
++        .map { Regex(it, RegexOption.IGNORE_CASE) }
++
++    fun isRefund(text: String): Boolean {
++        if (text.length < 10 || text.length > 1500) return false
++        if (!REFUND.containsMatchIn(text) || !CREDITED.containsMatchIn(text)) return false
++        if (NOT_YET.containsMatchIn(text)) return false
++        if (REFUND_SKIP.any { it.containsMatchIn(text) }) return false
++        return AMOUNT.containsMatchIn(text)
++    }
++
++    /** True when the message should go to the app: a spend, or a refund that has been credited. */
++    fun shouldSend(text: String): Boolean = isSpend(text) || isRefund(text)
+ }
+diff --git a/app/src/main/java/app/spendsense/SmsReceiver.kt b/app/src/main/java/app/spendsense/SmsReceiver.kt
+index 7be8016..914ba58 100644
+--- a/app/src/main/java/app/spendsense/SmsReceiver.kt
++++ b/app/src/main/java/app/spendsense/SmsReceiver.kt
+@@ -24,8 +24,8 @@ class SmsReceiver : BroadcastReceiver() {
+         val text = parts.joinToString("") { it.messageBody ?: "" }
+         val at = parts[0].timestampMillis
+ 
+-        // Filter on the phone: OTPs and everything that isn't a debit stop here.
+-        if (!SmsFilter.isSpend(text)) return
++        // Filter on the phone: OTPs and everything that isn't a debit or a credited refund stop here.
++        if (!SmsFilter.shouldSend(text)) return
+ 
+         val work = OneTimeWorkRequestBuilder<UploadWorker>()
+             .setInputData(workDataOf("text" to text, "from" to sender, "at" to at))
+diff --git a/app/src/main/java/app/spendsense/SpendWidget.kt b/app/src/main/java/app/spendsense/SpendWidget.kt
+new file mode 100644
+index 0000000..cec3ce9
+--- /dev/null
++++ b/app/src/main/java/app/spendsense/SpendWidget.kt
+@@ -0,0 +1,115 @@
++package app.spendsense
++
++import android.app.PendingIntent
++import android.appwidget.AppWidgetManager
++import android.appwidget.AppWidgetProvider
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.view.View
++import android.widget.RemoteViews
++import androidx.core.content.ContextCompat
++import org.json.JSONObject
++import java.text.NumberFormat
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++import java.util.TimeZone
++
++/**
++ * Home-screen widget: today's spend and what's left this month. It shows the last numbers the phone fetched,
++ * and refreshes every 30 minutes, when it is added, and whenever you leave the app.
++ * It reads with a separate widget token that can only see these few numbers.
++ */
++class SpendWidget : AppWidgetProvider() {
++
++    override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
++        renderAll(ctx)
++        WidgetWorker.refreshNow(ctx)
++    }
++
++    override fun onEnabled(ctx: Context) {
++        WidgetWorker.schedule(ctx)
++    }
++
++    override fun onDisabled(ctx: Context) {
++        WidgetWorker.cancel(ctx)
++    }
++
++    companion object {
++        private val IST: TimeZone = TimeZone.getTimeZone("Asia/Kolkata")
++
++        fun hasWidgets(ctx: Context): Boolean =
++            AppWidgetManager.getInstance(ctx).getAppWidgetIds(ComponentName(ctx, SpendWidget::class.java)).isNotEmpty()
++
++        /** Draws every SpendSense widget from the last saved numbers. */
++        fun renderAll(ctx: Context) {
++            val mgr = AppWidgetManager.getInstance(ctx)
++            val ids = mgr.getAppWidgetIds(ComponentName(ctx, SpendWidget::class.java))
++            if (ids.isEmpty()) return
++            val views = build(ctx)
++            for (id in ids) mgr.updateAppWidget(id, views)
++        }
++
++        private fun money(v: Double): String {
++            val f = NumberFormat.getCurrencyInstance(Locale("en", "IN"))
++            f.maximumFractionDigits = 0
++            f.minimumFractionDigits = 0
++            return f.format(v)
++        }
++
++        private fun build(ctx: Context): RemoteViews {
++            val v = RemoteViews(ctx.packageName, R.layout.widget_spend)
++            val open = PendingIntent.getActivity(
++                ctx, 2,
++                Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++            v.setOnClickPendingIntent(R.id.widget_root, open)
++
++            if (Store.widgetToken(ctx) == null) {
++                v.setTextViewText(R.id.widget_today, "—")
++                v.setViewVisibility(R.id.widget_left, View.GONE)
++                v.setTextViewText(R.id.widget_note, "Open SpendSense, then Settings, to turn the widget on")
++                return v
++            }
++            val raw = Store.widgetData(ctx)
++            val d = try { raw?.let { JSONObject(it) } } catch (_: Exception) { null }
++            if (d == null) {
++                v.setTextViewText(R.id.widget_today, "—")
++                v.setViewVisibility(R.id.widget_left, View.GONE)
++                v.setTextViewText(R.id.widget_note, "Loading…")
++                return v
++            }
++            // Numbers from an earlier day would mislead, so a stale "today" shows as a dash.
++            val todayIst = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = IST }.format(Date())
++            val asOf = d.optString("asOf")
++            val asOfIst = try {
++                val p = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
++                p.parse(asOf.take(19))
++            } catch (_: Exception) { null }
++            val sameDay = asOfIst != null && SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = IST }.format(asOfIst) == todayIst
++
++            v.setTextViewText(R.id.widget_today, if (sameDay) money(d.optDouble("today", 0.0)) else "—")
++            v.setViewVisibility(R.id.widget_left, View.VISIBLE)
++            val days = d.optInt("daysLeft", 0)
++            val dayWord = if (days == 1) "day" else "days"
++            if (d.isNull("left")) {
++                v.setTextViewText(R.id.widget_left, "${money(d.optDouble("spent", 0.0))} spent this month")
++                v.setTextColor(R.id.widget_left, ContextCompat.getColor(ctx, R.color.widget_text))
++            } else {
++                val left = d.optDouble("left", 0.0)
++                if (left < 0) {
++                    v.setTextViewText(R.id.widget_left, "${money(-left)} over this month")
++                    v.setTextColor(R.id.widget_left, ContextCompat.getColor(ctx, R.color.widget_bad))
++                } else {
++                    v.setTextViewText(R.id.widget_left, "${money(left)} left, $days $dayWord to go")
++                    v.setTextColor(R.id.widget_left, ContextCompat.getColor(ctx, R.color.widget_good))
++                }
++            }
++            val time = asOfIst?.let { SimpleDateFormat("h:mm a", Locale("en", "IN")).apply { timeZone = IST }.format(it).lowercase(Locale.ROOT) }
++            v.setTextViewText(R.id.widget_note, if (time != null && sameDay) "Updated $time" else "Not updated today yet")
++            return v
++        }
++    }
++}
+diff --git a/app/src/main/java/app/spendsense/Store.kt b/app/src/main/java/app/spendsense/Store.kt
+index a86c23e..4e28790 100644
+--- a/app/src/main/java/app/spendsense/Store.kt
++++ b/app/src/main/java/app/spendsense/Store.kt
+@@ -2,10 +2,12 @@ package app.spendsense
+ 
+ import android.content.Context
+ 
+-/** App-private settings. Holds only the add-only SMS token, never SMS text. */
++/** App-private settings. Holds the add-only SMS token, the read-only widget token and the widget's last numbers, never SMS text. */
+ object Store {
+     private const val FILE = "spendsense"
+     private const val TOKEN = "token"
++    private const val WIDGET_TOKEN = "widget_token"
++    private const val WIDGET_DATA = "widget_data"
+     private val TOKEN_SHAPE = Regex("^[A-Za-z0-9_-]{20,200}$")
+ 
+     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+@@ -21,4 +23,23 @@ object Store {
+     fun clear(c: Context) {
+         prefs(c).edit().remove(TOKEN).apply()
+     }
++
++    fun widgetToken(c: Context): String? = prefs(c).getString(WIDGET_TOKEN, null)
++
++    fun setWidgetToken(c: Context, token: String): Boolean {
++        if (!TOKEN_SHAPE.matches(token)) return false
++        prefs(c).edit().putString(WIDGET_TOKEN, token).remove(WIDGET_DATA).apply()
++        return true
++    }
++
++    fun widgetData(c: Context): String? = prefs(c).getString(WIDGET_DATA, null)
++
++    fun setWidgetData(c: Context, json: String) {
++        if (json.length > 4_000) return
++        prefs(c).edit().putString(WIDGET_DATA, json).apply()
++    }
++
++    fun clearWidget(c: Context) {
++        prefs(c).edit().remove(WIDGET_TOKEN).remove(WIDGET_DATA).apply()
++    }
+ }
+diff --git a/app/src/main/java/app/spendsense/WidgetWorker.kt b/app/src/main/java/app/spendsense/WidgetWorker.kt
+new file mode 100644
+index 0000000..30d8824
+--- /dev/null
++++ b/app/src/main/java/app/spendsense/WidgetWorker.kt
+@@ -0,0 +1,71 @@
++package app.spendsense
++
++import android.content.Context
++import androidx.work.Constraints
++import androidx.work.CoroutineWorker
++import androidx.work.ExistingPeriodicWorkPolicy
++import androidx.work.ExistingWorkPolicy
++import androidx.work.NetworkType
++import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.PeriodicWorkRequestBuilder
++import androidx.work.WorkManager
++import androidx.work.WorkerParameters
++import java.net.HttpURLConnection
++import java.net.URL
++import java.util.concurrent.TimeUnit
++import org.json.JSONObject
++
++/** Fetches today's spend and what's left for the widget, then redraws it. Sends nothing but the widget token. */
++class WidgetWorker(private val ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
++
++    override suspend fun doWork(): Result {
++        val token = Store.widgetToken(ctx) ?: run { SpendWidget.renderAll(ctx); return Result.success() }
++        val conn = (URL(BuildConfig.SITE + "/api/widget").openConnection() as HttpURLConnection)
++        try {
++            conn.requestMethod = "GET"
++            conn.connectTimeout = 15_000
++            conn.readTimeout = 20_000
++            conn.setRequestProperty("Authorization", "Bearer $token")
++            val code = conn.responseCode
++            if (code in 200..299) {
++                val reply = conn.inputStream.bufferedReader().use { it.readText() }
++                JSONObject(reply) // only keep it if it is real JSON
++                Store.setWidgetData(ctx, reply)
++                SpendWidget.renderAll(ctx)
++                return Result.success()
++            }
++            if (code == 401) {
++                // Turned off from another device, or replaced: ask to turn it on again.
++                Store.clearWidget(ctx)
++                SpendWidget.renderAll(ctx)
++                return Result.success()
++            }
++            return if (runAttemptCount < 3) Result.retry() else Result.success()
++        } catch (e: Exception) {
++            return if (runAttemptCount < 3) Result.retry() else Result.success()
++        } finally {
++            conn.disconnect()
++        }
++    }
++
++    companion object {
++        private const val PERIODIC = "widget-periodic"
++        private const val NOW = "widget-now"
++        private val online = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
++
++        fun schedule(ctx: Context) {
++            val req = PeriodicWorkRequestBuilder<WidgetWorker>(30, TimeUnit.MINUTES).setConstraints(online).build()
++            WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.KEEP, req)
++        }
++
++        fun refreshNow(ctx: Context) {
++            if (Store.widgetToken(ctx) == null) return
++            val req = OneTimeWorkRequestBuilder<WidgetWorker>().setConstraints(online).build()
++            WorkManager.getInstance(ctx).enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE, req)
++        }
++
++        fun cancel(ctx: Context) {
++            WorkManager.getInstance(ctx).cancelUniqueWork(PERIODIC)
++        }
++    }
++}
+diff --git a/app/src/main/res/drawable/widget_bg.xml b/app/src/main/res/drawable/widget_bg.xml
+new file mode 100644
+index 0000000..4c97180
+--- /dev/null
++++ b/app/src/main/res/drawable/widget_bg.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
++    <solid android:color="@color/widget_bg" />
++    <corners android:radius="22dp" />
++    <stroke android:width="1dp" android:color="@color/widget_line" />
++</shape>
+diff --git a/app/src/main/res/layout/widget_spend.xml b/app/src/main/res/layout/widget_spend.xml
+new file mode 100644
+index 0000000..4f514fe
+--- /dev/null
++++ b/app/src/main/res/layout/widget_spend.xml
+@@ -0,0 +1,52 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Today's spend and what's left this month. Colours follow the app: lavender paper by day, midnight by night. -->
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:id="@+id/widget_root"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:background="@drawable/widget_bg"
++    android:gravity="center_vertical"
++    android:orientation="vertical"
++    android:paddingStart="16dp"
++    android:paddingTop="10dp"
++    android:paddingEnd="16dp"
++    android:paddingBottom="10dp">
++
++    <TextView
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:text="Spent today"
++        android:textColor="@color/widget_muted"
++        android:textSize="12sp" />
++
++    <TextView
++        android:id="@+id/widget_today"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:maxLines="1"
++        android:text="—"
++        android:textColor="@color/widget_ink"
++        android:textSize="26sp"
++        android:textStyle="bold" />
++
++    <TextView
++        android:id="@+id/widget_left"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:ellipsize="end"
++        android:maxLines="1"
++        android:textColor="@color/widget_good"
++        android:textSize="13sp"
++        android:textStyle="bold"
++        android:visibility="gone" />
++
++    <TextView
++        android:id="@+id/widget_note"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_marginTop="2dp"
++        android:ellipsize="end"
++        android:maxLines="2"
++        android:textColor="@color/widget_muted"
++        android:textSize="11sp" />
++</LinearLayout>
+diff --git a/app/src/main/res/values-night/colors.xml b/app/src/main/res/values-night/colors.xml
+index 626cdf4..0132976 100644
+--- a/app/src/main/res/values-night/colors.xml
++++ b/app/src/main/res/values-night/colors.xml
+@@ -1,4 +1,12 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <color name="window_bg">#0B0F17</color>
++    <!-- Home-screen widget, matching the app's dark theme. -->
++    <color name="widget_bg">#1E1B2E</color>
++    <color name="widget_line">#322D4D</color>
++    <color name="widget_text">#F2EFFF</color>
++    <color name="widget_muted">#A9A4C6</color>
++    <color name="widget_ink">#C4B5FD</color>
++    <color name="widget_good">#6FD6C0</color>
++    <color name="widget_bad">#FF8FA0</color>
+ </resources>
+diff --git a/app/src/main/res/values/colors.xml b/app/src/main/res/values/colors.xml
+index 35f2459..4084451 100644
+--- a/app/src/main/res/values/colors.xml
++++ b/app/src/main/res/values/colors.xml
+@@ -1,4 +1,12 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <color name="window_bg">#F5F7FB</color>
++    <!-- Home-screen widget, matching the app's light theme. -->
++    <color name="widget_bg">#FFFFFF</color>
++    <color name="widget_line">#E9E5F3</color>
++    <color name="widget_text">#24213A</color>
++    <color name="widget_muted">#6B6880</color>
++    <color name="widget_ink">#6D4FD8</color>
++    <color name="widget_good">#2B7F72</color>
++    <color name="widget_bad">#C9364F</color>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+new file mode 100644
+index 0000000..5b10fa0
+--- /dev/null
++++ b/app/src/main/res/values/strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="widget_description">Today\'s spend and what\'s left this month</string>
++</resources>
+diff --git a/app/src/main/res/xml/spend_widget_info.xml b/app/src/main/res/xml/spend_widget_info.xml
+new file mode 100644
+index 0000000..cadebbb
+--- /dev/null
++++ b/app/src/main/res/xml/spend_widget_info.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Refreshing is done by WidgetWorker every 30 minutes, so the system timer is off (updatePeriodMillis 0). -->
++<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
++    android:description="@string/widget_description"
++    android:initialLayout="@layout/widget_spend"
++    android:minWidth="110dp"
++    android:minHeight="40dp"
++    android:minResizeWidth="110dp"
++    android:minResizeHeight="40dp"
++    android:previewLayout="@layout/widget_spend"
++    android:resizeMode="horizontal|vertical"
++    android:targetCellWidth="2"
++    android:targetCellHeight="1"
++    android:updatePeriodMillis="0"
++    android:widgetCategory="home_screen" />
